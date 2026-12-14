@@ -23,6 +23,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageCms, ImageOps
 
+from crop_outputs import Job, OutputConflict, OutputStore, open_output_store
+
 try:
     import rawpy
 except ImportError:  # RAW станет недоступен, остальное работает
@@ -226,13 +228,6 @@ def plan_crop(face: Face, img_w, img_h, cfg, notes):
     return (x0, y0, cw, ch), review
 
 
-def out_name(path: Path, collide: set) -> str:
-    stem = path.stem
-    if stem.lower() in collide:
-        stem = f"{stem}_{path.suffix.lstrip('.').lower()}"
-    return stem + ".jpg"
-
-
 # ----------------------------------------------------------------- обработка
 
 _DET: Detector | None = None
@@ -246,12 +241,11 @@ def _init(cfg):
     _DET = Detector(cfg.detector, Path(cfg.model), cfg.min_score)
 
 
-def process(path_str: str, name: str) -> Result:
+def process(job: Job) -> Result:
     cfg, det = _CFG, _DET
-    path = Path(path_str)
-    r = Result(src=path.name)
+    r = Result(src=job.source)
     try:
-        rgb = load_rgb(path)
+        rgb = load_rgb(job.path)
         faces = det.detect(rgb)
         if not faces:  # возможно, битая EXIF-ориентация
             for code, label in ((cv2.ROTATE_90_CLOCKWISE, 90), (cv2.ROTATE_90_COUNTERCLOCKWISE, -90)):
@@ -302,15 +296,11 @@ def process(path_str: str, name: str) -> Result:
         out = Image.fromarray(crop).resize((cfg.width, cfg.height), Image.LANCZOS)
         r.face_ratio = round(face.h * cfg.face_scale / chi, 3)
 
-        sub = "_review" if r.status == "review" else ""
-        dst = Path(cfg.dst) / sub / name
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        out.save(dst, "JPEG", quality=cfg.quality, subsampling=0, optimize=True,
+        out.save(cfg.stage / job.name, "JPEG", quality=cfg.quality, subsampling=0, optimize=True,
                  icc_profile=SRGB_BYTES)
-        r.dst = str(dst.relative_to(cfg.dst))
 
         if cfg.debug:
-            save_debug(rgb, faces, face, (x0i, y0i, cwi, chi), Path(cfg.dst) / "_debug" / name)
+            save_debug(rgb, faces, face, (x0i, y0i, cwi, chi), cfg.stage / "_debug" / job.name)
     except Exception as e:  # один битый файл не должен ронять пакет
         r.status = "error"
         r.notes.append(f"{type(e).__name__}: {e}")
@@ -330,8 +320,10 @@ def save_debug(rgb, faces, face, box, dst: Path):
     k = min(1.0, 1200 / max(img.shape[:2]))
     if k < 1:
         img = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(dst), img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    encoded, buffer = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not encoded:
+        raise OSError(f"не удалось сохранить разметку: {dst.name}")
+    dst.write_bytes(buffer.tobytes())
 
 
 # ----------------------------------------------------------------- CLI
@@ -382,37 +374,46 @@ def main(argv=None):
     if src.resolve() == dst.resolve():
         sys.exit("SRC и DST должны различаться")
     dst.mkdir(parents=True, exist_ok=True)
-    cfg.dst = str(dst.resolve())
+    dst = dst.resolve()
 
     it = src.rglob("*") if cfg.recursive else src.iterdir()
     files = sorted(f for f in it if f.is_file() and f.suffix.lower() in SUPPORTED
-                   and dst.resolve() not in f.resolve().parents)
-    stems: dict[str, int] = {}
-    for f in files:
-        stems[f.stem.lower()] = stems.get(f.stem.lower(), 0) + 1
-    collide = {s for s, n in stems.items() if n > 1}
-    jobs = [(f, out_name(f, collide)) for f in files]
-    if not cfg.overwrite:
-        jobs = [(f, n) for f, n in jobs
-                if not (dst / n).exists() and not (dst / "_review" / n).exists()]
-    print(f"файлов: {len(files)}, к обработке: {len(jobs)}, воркеров: {cfg.workers}")
-    if not jobs:
-        return
+                   and dst not in f.resolve().parents)
+    try:
+        with open_output_store(dst) as store:
+            jobs = store.prepare(files, src, cfg.overwrite)
+            print(f"файлов: {len(files)}, к обработке: {len(jobs)}, воркеров: {cfg.workers}")
+            if jobs:
+                run_batch(cfg, store, jobs)
+    except OutputConflict as exc:
+        sys.exit(str(exc))
 
+
+def run_batch(cfg, store: OutputStore, jobs: list[Job]):
     results = []
-    with ProcessPoolExecutor(cfg.workers, mp_context=mp.get_context("spawn"),
-                             initializer=_init, initargs=(cfg,)) as ex:
-        futs = [ex.submit(process, str(f), n) for f, n in jobs]
-        bar = tqdm(total=len(futs), unit="фото") if tqdm else None
-        for fu in as_completed(futs):
-            results.append(fu.result())
+    with store.stage_directory() as stage:
+        cfg.stage = stage
+        if cfg.debug:
+            (cfg.stage / "_debug").mkdir()
+        with ProcessPoolExecutor(cfg.workers, mp_context=mp.get_context("spawn"),
+                                 initializer=_init, initargs=(cfg,)) as ex:
+            futs = {ex.submit(process, job): job for job in jobs}
+            bar = tqdm(total=len(futs), unit="фото") if tqdm else None
+            for fu in as_completed(futs):
+                result = fu.result()
+                try:
+                    result.dst = store.publish(futs[fu], result.status, cfg.stage, cfg.debug)
+                except OSError as exc:
+                    result.status = "error"
+                    result.notes.append(f"{type(exc).__name__}: {exc}")
+                results.append(result)
+                if bar:
+                    bar.update()
             if bar:
-                bar.update()
-        if bar:
-            bar.close()
+                bar.close()
 
     results.sort(key=lambda r: r.src)
-    rep = dst / "report.csv"
+    rep = store.dst / "report.csv"
     new = not rep.exists() or cfg.overwrite
     with open(rep, "w" if new else "a", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh, delimiter=";")
