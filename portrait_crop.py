@@ -186,7 +186,17 @@ class Result:
 def rotate_image(rgb, deg, center):
     h, w = rgb.shape[:2]
     m = cv2.getRotationMatrix2D(center, deg, 1.0)
-    return cv2.warpAffine(rgb, m, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    rotated = cv2.warpAffine(rgb, m, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    return rotated, m
+
+
+def crop_inside_rotated_source(box, transform, img_w, img_h):
+    x, y, w, h = box
+    corners = np.array([[(x, y), (x + w - 1, y), (x, y + h - 1), (x + w - 1, y + h - 1)]],
+                       dtype=np.float64)
+    source = cv2.transform(corners, cv2.invertAffineTransform(transform))[0]
+    # Запас в два пикселя оставляет опору кубической интерполяции внутри исходника.
+    return bool(np.all(source >= 2) and np.all(source <= (img_w - 3, img_h - 3)))
 
 
 def plan_crop(face: Face, img_w, img_h, cfg, notes):
@@ -269,17 +279,22 @@ def process(job: Job) -> Result:
             else:
                 r.notes.append(f"посторонние лица ({len(faces) - 1}) проигнорированы")
 
+        transform = None
         roll = face.roll_deg()
         if cfg.straighten and abs(roll) > cfg.roll_threshold:
             if abs(roll) > 25:
                 r.notes.append(f"сильный наклон головы {roll:.0f}°, не выравниваю")
             else:
-                rgb = rotate_image(rgb, roll, face.eye_center())
-                r.rotation = round(roll, 1)
-                refound = [f for f in det.detect(rgb)]
-                if refound:
-                    cx, cy = face.eye_center()
-                    face = min(refound, key=lambda f: (f.eye_center()[0] - cx) ** 2 + (f.eye_center()[1] - cy) ** 2)
+                center = face.eye_center()
+                rotated, matrix = rotate_image(rgb, roll, center)
+                refound = det.detect(rotated)
+                matched = min(refound, key=lambda f: math.dist(f.eye_center(), center), default=None)
+                if matched is not None and math.dist(matched.eye_center(), center) <= 0.25 * min(face.w, face.h):
+                    rgb, faces, face, transform = rotated, refound, matched, matrix
+                    r.rotation = round(roll, 1)
+                else:
+                    r.notes.append("после выравнивания не удалось подтвердить выбранное лицо")
+                    r.status = "review"
 
         ih, iw = rgb.shape[:2]
         (x0, y0, cw, ch), review = plan_crop(face, iw, ih, cfg, r.notes)
@@ -288,6 +303,14 @@ def process(job: Job) -> Result:
 
         x0i, y0i = int(round(x0)), int(round(y0))
         cwi, chi = min(int(round(cw)), iw - x0i), min(int(round(ch)), ih - y0i)
+        box = (x0i, y0i, cwi, chi)
+        if (x0i > face.x or y0i > face.y
+                or x0i + cwi < face.x + face.w or y0i + chi < face.y + face.h):
+            r.notes.append("окно кадра обрезает выбранное лицо")
+            r.status = "review"
+        if transform is not None and not crop_inside_rotated_source(box, transform, iw, ih):
+            r.notes.append("после выравнивания окно захватывает заполненную кромку")
+            r.status = "review"
         crop = rgb[y0i:y0i + chi, x0i:x0i + cwi]
         r.scale = round(cfg.height / chi, 2)
         if r.scale > cfg.max_upscale:
@@ -300,7 +323,7 @@ def process(job: Job) -> Result:
                  icc_profile=SRGB_BYTES)
 
         if cfg.debug:
-            save_debug(rgb, faces, face, (x0i, y0i, cwi, chi), cfg.stage / "_debug" / job.name)
+            save_debug(rgb, faces, face, box, cfg.stage / "_debug" / job.name)
     except Exception as e:  # один битый файл не должен ронять пакет
         r.status = "error"
         r.notes.append(f"{type(e).__name__}: {e}")

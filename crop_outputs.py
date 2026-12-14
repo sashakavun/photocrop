@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,19 +23,44 @@ class Job:
     path: Path
     source: str
     name: str
+    owner: str
 
     @classmethod
     def from_path(cls, path: Path, src: Path) -> Job:
         source = path.relative_to(src).as_posix()
         stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', path.stem)[:40].strip(' .') or 'photo'
-        digest = hashlib.sha256(source.encode('utf-8')).hexdigest()
-        return cls(path, source, f'{stem}--{digest}.jpg')
+        root = Path(os.path.normcase(str(src.resolve())))
+        digest = hashlib.sha256(os.fsencode(root) + b'\0' + os.fsencode(source)).hexdigest()
+        return cls(path, source, f'{stem}--{digest}.jpg', (root / source).as_posix())
+
+
+def file_identity(path: Path) -> str | None:
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return f'{stat.S_IFMT(info.st_mode)}:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}'
 
 
 class OutputStore:
     def __init__(self, dst: Path, db: sqlite3.Connection):
         self.dst = dst
         self.db = db
+
+    def _artifacts(self, job: Job):
+        return {
+            path: (current, incoming)
+            for path, current, incoming in self.db.execute(
+                'SELECT path, current, incoming FROM artifacts WHERE name = ?', (job.name,)
+            )
+        }
+
+    def _check_path(self, job: Job, relative: str, artifacts) -> str | None:
+        target = self.dst / relative
+        identity = file_identity(target)
+        if identity is not None and identity not in artifacts.get(relative, ()):
+            raise OutputConflict(f'выходной путь уже занят: {target} (исходник: {job.source})')
+        return identity
 
     def prepare(self, files: list[Path], src: Path, overwrite: bool) -> list[Job]:
         jobs = []
@@ -44,9 +70,11 @@ class OutputStore:
             row = self.db.execute(
                 'SELECT source, status, output FROM outputs WHERE name = ?', (job.name,)
             ).fetchone()
-            if row and row[0] != job.source:
+            if row and row[0] != job.owner:
                 raise OutputConflict(f'имя {job.name} уже принадлежит {row[0]}, исходник: {job.source}')
 
+            artifacts = self._artifacts(job)
+            existing = set()
             for subdir in ('', '_review', '_debug'):
                 target = self.dst / subdir / job.name
                 key = target.resolve().as_posix().casefold()
@@ -55,12 +83,12 @@ class OutputStore:
                     raise OutputConflict(f'совпадают выходные пути: {other} ({other_source}) '
                                          f'и {target} ({job.source})')
                 targets[key] = target, job.source
-                if os.path.lexists(target) and (row is None or not target.is_file() or target.is_symlink()):
-                    raise OutputConflict(f'выходной путь уже занят: {target} (исходник: {job.source})')
+                relative = target.relative_to(self.dst).as_posix()
+                if self._check_path(job, relative, artifacts) is not None:
+                    existing.add(relative)
 
-            if not overwrite and row and row[1] in ('ok', 'review') and row[2]:
-                if (self.dst / row[2]).is_file():
-                    continue
+            if not overwrite and row and row[1] in ('ok', 'review') and row[2] in existing:
+                continue
             jobs.append(job)
 
         # Фиксируем владельцев имён и незавершённые задания до запуска воркеров.
@@ -68,7 +96,7 @@ class OutputStore:
             self.db.executemany(
                 "INSERT INTO outputs (name, source, status) VALUES (?, ?, 'pending') "
                 "ON CONFLICT(name) DO UPDATE SET status = 'pending'",
-                [(job.name, job.source) for job in jobs],
+                [(job.name, job.owner) for job in jobs],
             )
         return jobs
 
@@ -82,6 +110,27 @@ class OutputStore:
         with self.db:
             self.db.execute('DELETE FROM staging WHERE name = ?', (stage.name,))
 
+    def _replace(self, job: Job, staged: Path, relative: str, artifacts):
+        target = self.dst / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        previous = self._check_path(job, relative, artifacts)
+        new = file_identity(staged)
+        if new is None:
+            raise FileNotFoundError(f'временный файл отсутствует: {staged}')
+        # После сбоя в os.replace обе записанные версии распознаются по идентификатору файла.
+        with self.db:
+            self.db.execute(
+                'INSERT INTO artifacts (name, path, current, incoming) VALUES (?, ?, ?, ?) '
+                'ON CONFLICT(name, path) DO UPDATE SET current = excluded.current, incoming = excluded.incoming',
+                (job.name, relative, previous, new),
+            )
+        os.replace(staged, target)
+        with self.db:
+            self.db.execute(
+                'UPDATE artifacts SET current = incoming, incoming = NULL WHERE name = ? AND path = ?',
+                (job.name, relative),
+            )
+
     def publish(self, job: Job, status: str, stage: Path, debug: bool) -> str:
         if status == 'error':
             with self.db:
@@ -91,24 +140,24 @@ class OutputStore:
             raise ValueError(f'неизвестный статус результата: {status}')
 
         output = ''
-        ready = self.dst / job.name
-        review = self.dst / '_review' / job.name
-        debug_path = self.dst / '_debug' / job.name
-        stale = [ready, review, debug_path]
+        kept = set()
+        artifacts = self._artifacts(job)
         if status in ('ok', 'review'):
-            target = review if status == 'review' else ready
-            target.parent.mkdir(parents=True, exist_ok=True)
+            output = f'_review/{job.name}' if status == 'review' else job.name
             if debug:
-                debug_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(stage / '_debug' / job.name, debug_path)
-                stale.remove(debug_path)
-            os.replace(stage / job.name, target)
-            stale.remove(target)
-            output = target.relative_to(self.dst).as_posix()
+                debug_path = f'_debug/{job.name}'
+                self._replace(job, stage / debug_path, debug_path, artifacts)
+                kept.add(debug_path)
+            self._replace(job, stage / job.name, output, artifacts)
+            kept.add(output)
 
-        for path in stale:
-            path.unlink(missing_ok=True)
+        stale = artifacts.keys() - kept
+        for relative in stale:
+            if self._check_path(job, relative, artifacts) is not None:
+                (self.dst / relative).unlink(missing_ok=True)
         with self.db:
+            self.db.executemany('DELETE FROM artifacts WHERE name = ? AND path = ?',
+                                [(job.name, relative) for relative in stale])
             self.db.execute(
                 'UPDATE outputs SET status = ?, output = ? WHERE name = ?', (status, output, job.name)
             )
@@ -140,6 +189,10 @@ def open_output_store(dst: Path):
                 "status TEXT NOT NULL, output TEXT NOT NULL DEFAULT '')"
             )
             db.execute('CREATE TABLE IF NOT EXISTS staging (name TEXT PRIMARY KEY)')
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS artifacts (name TEXT COLLATE NOCASE NOT NULL, '
+                'path TEXT NOT NULL, current TEXT, incoming TEXT, PRIMARY KEY (name, path))'
+            )
             # Удаляем только временные каталоги, зарегистрированные предыдущим запуском.
             for (name,) in db.execute('SELECT name FROM staging'):
                 stage = state / name
